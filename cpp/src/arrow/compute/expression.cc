@@ -1044,7 +1044,7 @@ bool IsBinaryAssociativeCommutative(const Expression::Call& call) {
 
 Result<Expression> HandleInconsistentTypes(Expression::Call call,
                                            compute::ExecContext* exec_context) {
-  // historical note: due to reordering of arguments, the call may have
+  // historical issue: due to reordering of arguments, the call may have
   // inconsistent argument types. For example, the call's kernel may
   // correspond to `timestamp + duration` but the arguments happen to
   // be `duration, timestamp`. The addition itself is still commutative,
@@ -1054,7 +1054,7 @@ Result<Expression> HandleInconsistentTypes(Expression::Call call,
   //
   // The more correct fix for this problem is to ensure that all kernels of
   // functions which are commutative be commutative as well, which would
-  // obviate rebinding like this. In the context of historical note, this
+  // obviate rebinding like this. In the context of historical issue, this
   // would require rewriting KernelSignature so that a single kernel can
   // handle both `timestamp + duration` and `duration + timestamp`.
   if (call.kernel->signature->MatchesInputs(GetTypes(call.arguments))) {
@@ -1273,7 +1273,7 @@ struct Inequality {
     // The maximum number of values in the is_in expression set of values
     // in order to use the simplification.
     // If the set is large there are performance implications, see:
-    // historical performance discussion
+    // the legacy NaN pruning issue
     constexpr int16_t kIsInSimplificationMaxValueSet = 50;
     if (options->value_set.length() > kIsInSimplificationMaxValueSet) {
       return std::nullopt;

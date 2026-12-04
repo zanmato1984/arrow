@@ -715,7 +715,7 @@ static Status RegisterInvalidInit() {
   return Status::OK();
 }
 
-// historical note: The bad status in call binding is discarded.
+// historical issue: The bad status in call binding is discarded.
 TEST(Expression, BindCallError) {
   ASSERT_OK(RegisterInvalidInit());
   auto expr = call("invalid_init", {field_ref("i64")});
@@ -789,13 +789,13 @@ TEST(Expression, BindWithDecimalDivision) {
     expect_decimal_division_type(name, decimal128(2, 1), decimal128(2, 0),
                                  decimal128(5, 4));
 
-    // historical note: Expression call to decimal(3 ,2) / decimal(15, 2) wrong result type.
+    // historical issue: Expression call to decimal(3 ,2) / decimal(15, 2) wrong result type.
     // decimal128(3, 2) / decimal128(15, 2)
     // -> decimal128(19, 18) / decimal128(15, 2) = decimal128(19, 16)
     expect_decimal_division_type(name, decimal128(3, 2), decimal128(15, 2),
                                  decimal128(19, 16));
 
-    // historical note: Expression call to decimal(7 ,2) / decimal(6, 1) wrong result type.
+    // historical issue: Expression call to decimal(7 ,2) / decimal(6, 1) wrong result type.
     // decimal128(7, 2) / decimal128(6, 1)
     // -> decimal128(14, 9) / decimal128(6, 1) = decimal128(14, 8)
     expect_decimal_division_type(name, decimal128(7, 2), decimal128(6, 1),
@@ -836,7 +836,7 @@ TEST(Expression, BindWithImplicitCasts) {
                       literal(std::make_shared<TimestampScalar>(0, TimeUnit::NANO))),
                   cmp(field_ref("ts_s"),
                       literal(std::make_shared<TimestampScalar>(0, TimeUnit::SECOND))));
-    // historical note
+    // historical issue
     ExpectBindsTo(
         cmp(field_ref("ts_s_utc"),
             literal(std::make_shared<TimestampScalar>(0, TimeUnit::NANO, "UTC"))),
@@ -1063,6 +1063,58 @@ TEST(Expression, ExecuteCoalesceOnMixedDecimalTypes) {
   AssertDatumsEqual(actual, ArrayFromJSON(decimal128(4, 3), R"(["1.230", "2.345"])"));
 }
 
+TEST(Expression, CoalesceDictionaryTypes) {
+  auto check = [](const ArrayVector& arguments,
+                  const std::shared_ptr<DataType>& output_type,
+                  const std::shared_ptr<Array>& expected) {
+    FieldVector fields;
+    std::vector<Expression> args, expected_args;
+    for (size_t i = 0; i < arguments.size(); ++i) {
+      auto name = "arg" + std::to_string(i);
+      fields.push_back(field(name, arguments[i]->type()));
+      args.push_back(field_ref(name));
+      expected_args.push_back(arguments[i]->type()->Equals(output_type)
+                                  ? args.back()
+                                  : cast(args.back(), output_type));
+    }
+    Schema input_schema(fields);
+    Expression bound;
+    ExpectBindsTo(call("coalesce", args), call("coalesce", expected_args), &bound,
+                  input_schema);
+    ASSERT_NE(bound.type(), nullptr);
+    EXPECT_TRUE(bound.type()->Equals(output_type));
+    ASSERT_OK_AND_ASSIGN(auto input, StructArray::Make(arguments, fields));
+    ASSERT_OK_AND_ASSIGN(auto actual,
+                         ExecuteScalarExpression(bound, input_schema, Datum(input)));
+    ASSERT_OK(actual.make_array()->ValidateFull());
+    // Also check logical values when the result stays dictionary-encoded.
+    ASSERT_OK_AND_ASSIGN(actual, Cast(actual, expected->type()));
+    AssertDatumsEqual(actual, expected);
+  };
+
+  auto type = dictionary(int8(), int32());
+  auto left = DictArrayFromJSON(type, "[0, null, 1, null, null]", "[10, 30]");
+  auto right = DictArrayFromJSON(type, "[null, 0, 1, null, null]", "[20, 40]");
+  auto third = DictArrayFromJSON(type, "[null, null, null, 0, null]", "[50]");
+  auto expected = ArrayFromJSON(int32(), "[10, 20, 30, null, null]");
+  check({left}, type, ArrayFromJSON(int32(), "[10, null, 30, null, null]"));
+  check({left, right}, type, expected);
+  check({left, right, third}, type, ArrayFromJSON(int32(), "[10, 20, 30, 50, null]"));
+
+  for (const auto& other : {dictionary(int16(), int32()), dictionary(int8(), int64()),
+                            dictionary(int8(), int32(), /*ordered=*/true)}) {
+    auto output_type = checked_cast<const DictionaryType&>(*other).value_type();
+    auto mixed_right = DictArrayFromJSON(other, "[null, 0, 1, null, null]", "[20, 40]");
+    check({left, mixed_right}, output_type,
+          ArrayFromJSON(output_type, "[10, 20, 30, null, null]"));
+    check({mixed_right, left}, output_type,
+          ArrayFromJSON(output_type, "[10, 20, 40, null, null]"));
+    auto mixed_third = DictArrayFromJSON(other, "[null, null, null, 0, null]", "[50]");
+    check({left, right, mixed_third}, output_type,
+          ArrayFromJSON(output_type, "[10, 20, 30, 50, null]"));
+  }
+}
+
 TEST(Expression, BindNestedCall) {
   auto expr = add(field_ref("a"),
                   call("subtract", {call("multiply", {field_ref("b"), field_ref("c")}),
@@ -1274,7 +1326,7 @@ TEST(Expression, ExecuteCallWithNoArguments) {
 }
 
 TEST(Expression, ExecuteChunkedArray) {
-  // historical note: compute should generate the right result if input
+  // historical issue: compute should generate the right result if input
   // ExecBatch is `chunked_array`.
   auto input_schema = struct_({field("a", struct_({
                                               field("a", float64()),

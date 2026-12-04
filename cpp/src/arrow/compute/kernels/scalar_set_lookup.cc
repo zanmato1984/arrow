@@ -84,7 +84,7 @@ struct SetLookupState : public SetLookupStateBase {
     auto visit_valid = [&](T v) {
       const auto memo_size = static_cast<int32_t>(memo_index_to_value_index.size());
       int32_t unused_memo_index;
-      // (capture `memo_size` by value because of historical note)
+      // (capture `memo_size` by value because of historical issue)
       auto on_found = [&, memo_size](int32_t memo_index) {
         DCHECK_LT(memo_index, memo_size);
       };
