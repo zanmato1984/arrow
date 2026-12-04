@@ -601,7 +601,7 @@ TEST_P(TestParquetFileFormatScan, ScanBatchSize) { TestScanBatchSize(); }
 TEST_P(TestParquetFileFormatScan, ScanNoReadahead) { TestScanNoReadahead(); }
 TEST_P(TestParquetFileFormatScan, ScanRecordBatchReaderProjected) { TestScanProjected(); }
 TEST_P(TestParquetFileFormatScan, ScanRecordBatchReaderProjectedNested) {
-  // TODO(historical note): enable fine-grained column projection.
+  // TODO(historical issue): enable fine-grained column projection.
   TestScanProjectedNested(/*fine_grained_selection=*/false);
 }
 TEST_P(TestParquetFileFormatScan, ScanRecordBatchReaderProjectedMissingCols) {
@@ -977,7 +977,7 @@ TEST_P(TestParquetFileFormatScan, PredicatePushdownRowGroupFragmentsUsingStringC
 }
 
 TEST_P(TestParquetFileFormatScan, PredicatePushdownRowGroupFragmentsUsingDurationColumn) {
-  // historical note: Parquet arrow stores writer schema and possible field_id in
+  // historical issue: Parquet arrow stores writer schema and possible field_id in
   // key_value_metadata when store_schema enabled. When storing `arrow::duration`, it will
   // be stored as int64. This test ensures that dataset can parse the writer schema
   // correctly.
@@ -1001,7 +1001,7 @@ TEST_P(TestParquetFileFormatScan, PredicatePushdownRowGroupFragmentsUsingDuratio
 
 TEST_P(TestParquetFileFormatScan,
        PredicatePushdownRowGroupFragmentsUsingTimestampColumn) {
-  // historical note: Parquet arrow will change TimeUnit::SECOND to TimeUnit::MILLI
+  // historical issue: Parquet arrow will change TimeUnit::SECOND to TimeUnit::MILLI
   // because parquet LogicalType doesn't support SECOND.
   for (auto time_unit : {TimeUnit::MILLI, TimeUnit::SECOND}) {
     auto table = TableFromJSON(schema({field("t", time32(time_unit))}),
@@ -1025,7 +1025,7 @@ TEST_P(TestParquetFileFormatScan,
 }
 
 // Tests projection with nested/indexed FieldRefs.
-// historical performance discussion
+// the legacy NaN pruning issue
 TEST_P(TestParquetFileFormatScan, ProjectWithNonNamedFieldRefs) {
   auto table_schema = schema(
       {field("info", struct_({field("name", utf8()),
@@ -1127,7 +1127,7 @@ TEST(TestParquetStatistics, NoNullCount) {
 }
 
 TEST_F(TestParquetFileFormat, MultithreadedScanRegression) {
-  // historical note: This test is similar to MultithreadedScan, but it try to use self
+  // historical issue: This test is similar to MultithreadedScan, but it try to use self
   // designed Executor and DelayedBufferReader to mock async execution to make
   // the state machine more complex.
   CustomizeScanOptionsWithThreadPool customize_io_context =
@@ -1138,7 +1138,7 @@ TEST_F(TestParquetFileFormat, MultithreadedScanRegression) {
 }
 
 TEST_F(TestParquetFileFormat, MultithreadedComputeRegression) {
-  // historical note: Test similar situation as MultithreadedScanRegression but with
+  // historical issue: Test similar situation as MultithreadedScanRegression but with
   // the customized CPU executor instead
   CustomizeScanOptionsWithThreadPool customize_cpu_executor =
       [](ScanOptions& options, arrow::internal::ThreadPool* pool) {

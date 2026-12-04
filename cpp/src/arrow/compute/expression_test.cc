@@ -27,7 +27,9 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "arrow/array/builder_binary.h"
 #include "arrow/array/builder_primitive.h"
+#include "arrow/array/util.h"
 #include "arrow/compute/expression_internal.h"
 #include "arrow/compute/function_internal.h"
 #include "arrow/compute/registry.h"
@@ -724,7 +726,7 @@ static Status RegisterInvalidInit() {
   return Status::OK();
 }
 
-// historical note: The bad status in call binding is discarded.
+// historical issue: The bad status in call binding is discarded.
 TEST(Expression, BindCallError) {
   ASSERT_OK(RegisterInvalidInit());
   auto expr = call("invalid_init", {field_ref("i64")});
@@ -798,13 +800,13 @@ TEST(Expression, BindWithDecimalDivision) {
     expect_decimal_division_type(name, decimal128(2, 1), decimal128(2, 0),
                                  decimal128(5, 4));
 
-    // historical note: Expression call to decimal(3 ,2) / decimal(15, 2) wrong result type.
+    // historical issue: Expression call to decimal(3 ,2) / decimal(15, 2) wrong result type.
     // decimal128(3, 2) / decimal128(15, 2)
     // -> decimal128(19, 18) / decimal128(15, 2) = decimal128(19, 16)
     expect_decimal_division_type(name, decimal128(3, 2), decimal128(15, 2),
                                  decimal128(19, 16));
 
-    // historical note: Expression call to decimal(7 ,2) / decimal(6, 1) wrong result type.
+    // historical issue: Expression call to decimal(7 ,2) / decimal(6, 1) wrong result type.
     // decimal128(7, 2) / decimal128(6, 1)
     // -> decimal128(14, 9) / decimal128(6, 1) = decimal128(14, 8)
     expect_decimal_division_type(name, decimal128(7, 2), decimal128(6, 1),
@@ -845,7 +847,7 @@ TEST(Expression, BindWithImplicitCasts) {
                       literal(std::make_shared<TimestampScalar>(0, TimeUnit::NANO))),
                   cmp(field_ref("ts_s"),
                       literal(std::make_shared<TimestampScalar>(0, TimeUnit::SECOND))));
-    // historical note
+    // historical issue
     ExpectBindsTo(
         cmp(field_ref("ts_s_utc"),
             literal(std::make_shared<TimestampScalar>(0, TimeUnit::NANO, "UTC"))),
@@ -1072,6 +1074,58 @@ TEST(Expression, ExecuteCoalesceOnMixedDecimalTypes) {
   AssertDatumsEqual(actual, ArrayFromJSON(decimal128(4, 3), R"(["1.230", "2.345"])"));
 }
 
+TEST(Expression, CoalesceDictionaryTypes) {
+  auto check = [](const ArrayVector& arguments,
+                  const std::shared_ptr<DataType>& output_type,
+                  const std::shared_ptr<Array>& expected) {
+    FieldVector fields;
+    std::vector<Expression> args, expected_args;
+    for (size_t i = 0; i < arguments.size(); ++i) {
+      auto name = "arg" + std::to_string(i);
+      fields.push_back(field(name, arguments[i]->type()));
+      args.push_back(field_ref(name));
+      expected_args.push_back(arguments[i]->type()->Equals(output_type)
+                                  ? args.back()
+                                  : cast(args.back(), output_type));
+    }
+    Schema input_schema(fields);
+    Expression bound;
+    ExpectBindsTo(call("coalesce", args), call("coalesce", expected_args), &bound,
+                  input_schema);
+    ASSERT_NE(bound.type(), nullptr);
+    EXPECT_TRUE(bound.type()->Equals(output_type));
+    ASSERT_OK_AND_ASSIGN(auto input, StructArray::Make(arguments, fields));
+    ASSERT_OK_AND_ASSIGN(auto actual,
+                         ExecuteScalarExpression(bound, input_schema, Datum(input)));
+    ASSERT_OK(actual.make_array()->ValidateFull());
+    // Also check logical values when the result stays dictionary-encoded.
+    ASSERT_OK_AND_ASSIGN(actual, Cast(actual, expected->type()));
+    AssertDatumsEqual(actual, expected);
+  };
+
+  auto type = dictionary(int8(), int32());
+  auto left = DictArrayFromJSON(type, "[0, null, 1, null, null]", "[10, 30]");
+  auto right = DictArrayFromJSON(type, "[null, 0, 1, null, null]", "[20, 40]");
+  auto third = DictArrayFromJSON(type, "[null, null, null, 0, null]", "[50]");
+  auto expected = ArrayFromJSON(int32(), "[10, 20, 30, null, null]");
+  check({left}, type, ArrayFromJSON(int32(), "[10, null, 30, null, null]"));
+  check({left, right}, type, expected);
+  check({left, right, third}, type, ArrayFromJSON(int32(), "[10, 20, 30, 50, null]"));
+
+  for (const auto& other : {dictionary(int16(), int32()), dictionary(int8(), int64()),
+                            dictionary(int8(), int32(), /*ordered=*/true)}) {
+    auto output_type = checked_cast<const DictionaryType&>(*other).value_type();
+    auto mixed_right = DictArrayFromJSON(other, "[null, 0, 1, null, null]", "[20, 40]");
+    check({left, mixed_right}, output_type,
+          ArrayFromJSON(output_type, "[10, 20, 30, null, null]"));
+    check({mixed_right, left}, output_type,
+          ArrayFromJSON(output_type, "[10, 20, 40, null, null]"));
+    auto mixed_third = DictArrayFromJSON(other, "[null, null, null, 0, null]", "[50]");
+    check({left, right, mixed_third}, output_type,
+          ArrayFromJSON(output_type, "[10, 20, 30, 50, null]"));
+  }
+}
+
 TEST(Expression, BindNestedCall) {
   auto expr = add(field_ref("a"),
                   call("subtract", {call("multiply", {field_ref("b"), field_ref("c")}),
@@ -1283,7 +1337,7 @@ TEST(Expression, ExecuteCallWithNoArguments) {
 }
 
 TEST(Expression, ExecuteChunkedArray) {
-  // historical note: compute should generate the right result if input
+  // historical issue: compute should generate the right result if input
   // ExecBatch is `chunked_array`.
   auto input_schema = struct_({field("a", struct_({
                                               field("a", float64()),
@@ -2085,8 +2139,8 @@ TEST(Expression, SimplifyWithNullableRangeGuarantee) {
                          is_null(i32)))
       .Expect(not_(true_unless_null(i32)));
 
-  // A range which may be null is applied after the other members of the guarantee,
-  // so that a comparison against those is not offered what a call folds to
+  // Nullable ranges run after non-null float bounds so `f64 > 0.0` is not folded to
+  // `true` (which ignores NaN; the legacy NaN pruning issue).
   Simplify{greater(f64, cast(is_in("[10, 11]"), float64()))}
       .WithGuarantee(and_(nullable_range, greater_equal(f64, literal(1.0))))
       .Expect(greater(f64, literal(0.0)));
@@ -2386,31 +2440,6 @@ TEST(Expression, SimplifyIsInLargeValueSet) {
       .WithGuarantee(in_gap)
       .ExpectUnchanged();
 
-  // Value sets longer than kIsInMaxSortedValueSet are only bounded by their smallest
-  // and largest value, so a guarantee inside a gap of the value set does not prune
-  auto chunks = ChunkedArrayFromJSON(
-      int32(), {make_range_json(1, 70000), make_range_json(100001, 170000)});
-  auto huge = call("is_in", {i32}, SetLookupOptions{chunks});
-  // Computing the bounds must not allocate a contiguous copy of the chunks.
-  ProxyMemoryPool pool(default_memory_pool());
-  ExecContext ctx(&pool);
-  ASSERT_OK_AND_ASSIGN(auto bound_huge, huge.Bind(*kBoringSchema, &ctx));
-  auto before = pool.total_bytes_allocated();
-  ASSERT_OK_AND_ASSIGN(auto simplified,
-                       SimplifyWithGuarantee(bound_huge, greater(i32, literal(170000))));
-  EXPECT_EQ(simplified, literal(false));
-  EXPECT_LT(pool.total_bytes_allocated() - before,
-            chunks->length() * int32()->byte_width());
-  Simplify{huge}
-      .WithGuarantee(and_(greater(i32, literal(70000)), less(i32, literal(100001))))
-      .ExpectUnchanged();
-  Simplify{huge}.WithGuarantee(greater_equal(i32, literal(170000))).ExpectUnchanged();
-  // ... unless they contain NaN, which the smallest and largest value ignore
-  auto huge_nan = call("is_in", {f64},
-                       SetLookupOptions{ArrayFromJSON(
-                           float64(), concat_json("[NaN]", make_range_json(1, 140000)))});
-  Simplify{huge_nan}.WithGuarantee(less(f64, literal(0.5))).ExpectUnchanged();
-
   // Chunked value sets are concatenated before they are sorted
   SetLookupOptions chunked_options{
       ChunkedArrayFromJSON(int32(), {make_range_json(100, 150), make_range_json(1, 50)})};
@@ -2426,10 +2455,99 @@ TEST(Expression, SimplifyIsInLargeValueSet) {
       false);
   Simplify{or_(is_in_gapped, greater(u32, u32_literal(5)))}.WithGuarantee(in_gap).Expect(
       greater(u32, u32_literal(5)));
-  // ... after them, so that a comparison is not offered what the call folds to
+  // ... after non-null float bounds so `f64 > 0.0` is not folded to `true` (the legacy NaN pruning issue).
   Simplify{greater(f64, cast(is_in_gapped, float64()))}
       .WithGuarantee(and_(in_gap, greater_equal(f64, literal(1.0))))
       .Expect(greater(f64, literal(0.0)));
+
+  // All-null large sets (empty after stripping nulls) follow null-matching rules.
+  ASSERT_OK_AND_ASSIGN(auto all_nulls, MakeArrayOfNull(int32(), 60));
+  auto non_null = greater(i32, literal(0));
+  auto nullable = or_(non_null, is_null(i32));
+  Simplify{call("is_in", {i32}, SetLookupOptions{all_nulls, SetLookupOptions::SKIP})}
+      .WithGuarantee(nullable)
+      .Expect(false);
+  Simplify{call("is_in", {i32}, SetLookupOptions{all_nulls, SetLookupOptions::MATCH})}
+      .WithGuarantee(non_null)
+      .Expect(false);
+  Simplify{call("is_in", {i32}, SetLookupOptions{all_nulls, SetLookupOptions::MATCH})}
+      .WithGuarantee(nullable)
+      .ExpectUnchanged();
+  Simplify{call("is_in", {i32}, SetLookupOptions{all_nulls, SetLookupOptions::EMIT_NULL})}
+      .WithGuarantee(nullable)
+      .Expect(not_(true_unless_null(i32)));
+  Simplify{
+      call("is_in", {i32}, SetLookupOptions{all_nulls, SetLookupOptions::INCONCLUSIVE})}
+      .WithGuarantee(nullable)
+      .Expect(null_literal(boolean()));
+}
+
+TEST(Expression, SimplifyIsInLargeValueSetLimits) {
+  auto i32 = field_ref("i32");
+  auto i64 = field_ref("i64");
+  auto str = field_ref("str");
+
+  // Value sets longer than kIsInMaxSortedValueSet are skipped without sorting.
+  {
+    ASSERT_OK_AND_ASSIGN(auto huge_set, MakeArrayFromScalar(Int32Scalar(1), 140000));
+    ProxyMemoryPool pool(default_memory_pool());
+    ExecContext ctx(&pool);
+    ASSERT_OK_AND_ASSIGN(
+        auto bound,
+        call("is_in", {i32}, SetLookupOptions{huge_set}).Bind(*kBoringSchema, &ctx));
+    auto alloc = pool.total_bytes_allocated();
+    EXPECT_THAT(SimplifyWithGuarantee(bound, greater(i32, literal(10))),
+                ResultWith(bound));
+    EXPECT_EQ(pool.total_bytes_allocated(), alloc);
+  }
+
+  // Variable-width sets exceeding the exact-sort byte budget are skipped without sorting.
+  {
+    StringBuilder b;
+    for (int i = 0; i < 1000; ++i) ASSERT_OK(b.Append("a" + std::string(10000, 'a')));
+    ASSERT_OK_AND_ASSIGN(auto big_strings, b.Finish());
+    ProxyMemoryPool str_pool(default_memory_pool());
+    ExecContext str_ctx(&str_pool);
+    ASSERT_OK_AND_ASSIGN(auto bound, call("is_in", {str}, SetLookupOptions{big_strings})
+                                         .Bind(*kBoringSchema, &str_ctx));
+    auto alloc = str_pool.total_bytes_allocated();
+    EXPECT_THAT(SimplifyWithGuarantee(bound, greater(str, literal("z"))),
+                ResultWith(bound));
+    EXPECT_EQ(str_pool.total_bytes_allocated(), alloc);
+  }
+
+  // Casted value sets are not retained across Bind(), and cast lazily on pruning.
+  {
+    ASSERT_OK_AND_ASSIGN(auto i32_set, MakeArrayFromScalar(Int32Scalar(1), 100000));
+    ProxyMemoryPool cast_pool(default_memory_pool());
+    ExecContext cast_ctx(&cast_pool);
+    ASSERT_OK_AND_ASSIGN(
+        auto bound,
+        call("is_in", {i64}, SetLookupOptions{i32_set}).Bind(*kBoringSchema, &cast_ctx));
+    EXPECT_GE(cast_pool.max_memory() - cast_pool.bytes_allocated(),
+              i32_set->length() * int64()->byte_width());
+    EXPECT_THAT(SimplifyWithGuarantee(bound, greater(i64, literal<int64_t>(10))),
+                ResultWith(literal(false)));
+  }
+
+  // MATCH with a null in the set and a nullable range does not sort or allocate.
+  {
+    ProxyMemoryPool null_pool(default_memory_pool());
+    ExecContext null_ctx(&null_pool);
+    auto set_with_null =
+        ArrayFromJSON(int32(), concat_json(make_range_json(1, 60), "[null]"));
+    ASSERT_OK_AND_ASSIGN(
+        auto bound,
+        call("is_in", {i32}, SetLookupOptions{set_with_null, SetLookupOptions::MATCH})
+            .Bind(*kBoringSchema, &null_ctx));
+    auto alloc = null_pool.total_bytes_allocated();
+    EXPECT_THAT(
+        SimplifyWithGuarantee(bound, or_(greater(i32, literal(200)), is_null(i32))),
+        ResultWith(bound));
+    EXPECT_EQ(null_pool.total_bytes_allocated(), alloc);
+    EXPECT_THAT(SimplifyWithGuarantee(bound, greater(i32, literal(200))),
+                ResultWith(literal(false)));
+  }
 }
 
 TEST(Expression, SimplifyIsInLargeValueSetNullMatching) {

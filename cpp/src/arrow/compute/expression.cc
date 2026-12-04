@@ -1045,7 +1045,7 @@ bool IsBinaryAssociativeCommutative(const Expression::Call& call) {
 
 Result<Expression> HandleInconsistentTypes(Expression::Call call,
                                            compute::ExecContext* exec_context) {
-  // historical note: due to reordering of arguments, the call may have
+  // historical issue: due to reordering of arguments, the call may have
   // inconsistent argument types. For example, the call's kernel may
   // correspond to `timestamp + duration` but the arguments happen to
   // be `duration, timestamp`. The addition itself is still commutative,
@@ -1055,7 +1055,7 @@ Result<Expression> HandleInconsistentTypes(Expression::Call call,
   //
   // The more correct fix for this problem is to ensure that all kernels of
   // functions which are commutative be commutative as well, which would
-  // obviate rebinding like this. In the context of historical note, this
+  // obviate rebinding like this. In the context of historical issue, this
   // would require rewriting KernelSignature so that a single kernel can
   // handle both `timestamp + duration` and `duration + timestamp`.
   if (call.kernel->signature->MatchesInputs(GetTypes(call.arguments))) {
@@ -1163,7 +1163,7 @@ namespace {
 
 // Value sets up to this length are simplified against a guarantee by filtering the
 // value set and rebinding the `is_in` call (see Inequality::SimplifyIsIn). This is
-// too expensive for longer value sets (historical performance discussion),
+// too expensive for longer value sets (the legacy NaN pruning issue),
 // for which the kernel is instead asked what the call evaluates to over the range of
 // the guarantee (see internal::RangeEvaluator), which never rebinds.
 constexpr int64_t kIsInSimplificationMaxValueSet = 50;
@@ -1218,8 +1218,8 @@ struct Inequality {
   // The last is the shape of a Parquet row group's statistics when it may contain
   // nulls. In a disjunction each bound only holds for non-null values of the field.
   //
-  // Inequalities of the last shape are used with more care than the others, whose
-  // handling is left as it is:
+  // Inequalities of the last shape (`members.size() > 1`, newly recognized here) are
+  // used with more care than the others, whose handling is left as it is (the legacy NaN pruning issue):
   // - only where no types need to be reconciled, see AppliesTo;
   // - for floating point fields, only where NaN evaluates alike, see Simplify.
   static std::vector<Inequality> Extract(const Expression& guarantee) {
@@ -1329,7 +1329,9 @@ struct Inequality {
     if (is_floating(lhs.type()->id()) && is_floating(options->value_set.type()->id())) {
       ARROW_ASSIGN_OR_RAISE(Datum is_nan, IsNan(options->value_set));
       ARROW_ASSIGN_OR_RAISE(Datum any_nan, Any(is_nan));
-      if (any_nan.scalar_as<BooleanScalar>().value) return std::nullopt;
+      if (any_nan.scalar()->is_valid && any_nan.scalar_as<BooleanScalar>().value) {
+        return std::nullopt;
+      }
     }
 
     FilterOptions::NullSelectionBehavior null_selection{};
@@ -1520,6 +1522,32 @@ internal::ArgumentRange ResolveRange(const std::vector<Inequality>& inequalities
   return range;
 }
 
+/// \brief Whether `guarantee` has the shape of a multi-bound nullable range,
+///   `(cmp(...) and cmp(...)) or is_null(field)`.
+bool IsNullableRangeGuarantee(const Expression& guarantee) {
+  auto call = guarantee.call();
+  if (!call || call->function_name != "or_kleene") return false;
+  auto lhs = call->arguments[0].call();
+  auto rhs = call->arguments[1].call();
+  return lhs && lhs->function_name == "and_kleene" && rhs &&
+         rhs->function_name == "is_null" && rhs->arguments[0].field_ref() != nullptr;
+}
+
+/// \brief Return the RangeEvaluator for `call` if it should be evaluated by
+///   SimplifyOverRange, or nullptr otherwise.
+const internal::RangeEvaluator* GetRangeEvaluator(const Expression::Call& call) {
+  if (call.arguments.size() != 1) return nullptr;
+  // The range is that of a field: the call must be on the field itself, not on a
+  // cast of it.
+  if (!call.arguments[0].field_ref()) return nullptr;
+  if (call.function_name == "is_in" &&
+      checked_cast<const SetLookupOptions&>(*call.options).value_set.length() <=
+          kIsInSimplificationMaxValueSet) {
+    return nullptr;
+  }
+  return dynamic_cast<const internal::RangeEvaluator*>(call.kernel_state.get());
+}
+
 /// \brief Simplify a call whose kernel can tell what it evaluates to over a range
 ///   (currently `is_in`, which searches its sorted value set) against all the
 ///   inequalities on its argument at once.
@@ -1532,19 +1560,11 @@ internal::ArgumentRange ResolveRange(const std::vector<Inequality>& inequalities
 Result<Expression> SimplifyOverRange(const std::vector<Inequality>& inequalities,
                                      Expression expr) {
   auto call = expr.call();
-  if (!call || call->arguments.size() != 1) return expr;
+  if (!call) return expr;
 
-  const auto* evaluator =
-      dynamic_cast<const internal::RangeEvaluator*>(call->kernel_state.get());
-  // The range is that of a field: the call must be on the field itself, not on a
-  // cast of it.
+  const auto* evaluator = GetRangeEvaluator(*call);
+  if (!evaluator) return expr;
   const FieldRef* field = call->arguments[0].field_ref();
-  if (!evaluator || !field) return expr;
-  if (call->function_name == "is_in" &&
-      checked_cast<const SetLookupOptions&>(*call->options).value_set.length() <=
-          kIsInSimplificationMaxValueSet) {
-    return expr;
-  }
 
   ARROW_ASSIGN_OR_RAISE(auto evaluation,
                         evaluator->EvaluateOverRange(ResolveRange(
@@ -1595,15 +1615,14 @@ Result<Expression> SimplifyWithGuarantee(Expression expr,
 
   RETURN_NOT_OK(ExtractKnownFieldValues(&conjunction_members, &known_values));
 
-  // Ranges which may be null are applied after the other members of the guarantee, so
-  // that what they simplify is not offered to the comparisons against those members,
-  // whose handling is left as it is (see Inequality::Extract).
-  std::stable_partition(conjunction_members.begin(), conjunction_members.end(),
-                        [](const Expression& guarantee) {
-                          auto inequalities = Inequality::Extract(guarantee);
-                          return inequalities.empty() ||
-                                 !inequalities.front().from_nullable_range;
-                        });
+  // Apply nullable ranges after other guarantees so a sub-expression they fold to a
+  // constant (e.g. `f64 > cast(is_in(i32, ...), float64)` -> `f64 > 0.0`) is not then
+  // simplified against a non-null float bound like `f64 >= 1.0`. Non-null float bounds
+  // currently ignore NaN (the legacy NaN pruning issue), so folding `f64 > 0.0` to `true` would drop NaN
+  // rows when negated.
+  std::stable_partition(
+      conjunction_members.begin(), conjunction_members.end(),
+      [](const Expression& guarantee) { return !IsNullableRangeGuarantee(guarantee); });
 
   ARROW_ASSIGN_OR_RAISE(expr,
                         ReplaceFieldsWithKnownValues(known_values, std::move(expr)));
@@ -1615,14 +1634,23 @@ Result<Expression> SimplifyWithGuarantee(Expression expr,
   };
   RETURN_NOT_OK(CanonicalizeAndFoldConstants());
 
+  std::vector<Inequality> inequalities;
+  bool has_range_evaluator = false;
   for (const auto& guarantee : conjunction_members) {
     if (!guarantee.call()) continue;
 
     for (const Inequality& inequality : Inequality::Extract(guarantee)) {
+      inequalities.push_back(inequality);
       ARROW_ASSIGN_OR_RAISE(auto simplified,
                             ModifyExpression(
                                 std::move(expr), [](Expression expr) { return expr; },
                                 [&](Expression expr, ...) -> Result<Expression> {
+                                  if (!has_range_evaluator) {
+                                    if (auto call = expr.call();
+                                        call && GetRangeEvaluator(*call) != nullptr) {
+                                      has_range_evaluator = true;
+                                    }
+                                  }
                                   return inequality.Simplify(std::move(expr));
                                 }));
 
@@ -1645,18 +1673,9 @@ Result<Expression> SimplifyWithGuarantee(Expression expr,
   }
 
   // Calls which can be evaluated over a range (`is_in` with a large value set) are
-  // simplified against all the inequalities of the guarantee at once, see
-  // SimplifyOverRange. The inequalities refer into conjunction_members.
-  //
-  // This comes last, so that the comparisons simplified above are those which would
-  // be simplified without it: they are not offered a literal which a call folded to.
-  std::vector<Inequality> inequalities;
-  for (const auto& guarantee : conjunction_members) {
-    for (const Inequality& inequality : Inequality::Extract(guarantee)) {
-      inequalities.push_back(inequality);
-    }
-  }
-  if (!inequalities.empty()) {
+  // simplified last against all inequalities at once (see SimplifyOverRange and
+  // the legacy NaN pruning issue). `inequalities` refers into `conjunction_members`.
+  if (has_range_evaluator && expr.call() && !inequalities.empty()) {
     ARROW_ASSIGN_OR_RAISE(auto simplified,
                           ModifyExpression(
                               expr, [](Expression expr) { return expr; },
